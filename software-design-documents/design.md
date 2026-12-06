@@ -165,7 +165,7 @@
 | 类 | `serviceInterface` | 门面类 · Service 子系统 | public | — | — | — |
 | 属性 | `schedManager` | `schedManager*` | private | 初值 `nullptr` | — | 关联，构造装配注入 |
 | 属性 | `running` | `bool` | private | 初值 `false` | — | 服务运行标志 |
-| 属性 | `socketPath` | `std::string` | private | 初值 `""` | — | **全系统单存于此**，调 `UDSService` 时传参 |
+| 属性 | `socketPath` | `std::string` | private | 初值 `""` | — | 配置来源（构造注入，§4.3.1 `[server] socket_path`）；**监听端点的权威存储在 §3.2**——`UDSService::socketPath` 静态自持（供 `stop()` `unlink`），本属性仅作 `start` 传参携带 |
 | 属性 | `maxConn` | `int` | private | 初值 `16` | — | UDS 并发连接上限（来源 §4.3.1 `[server] max_conn`）；`start()` 调 `UDSService::start` 时传参 |
 | 方法 | `serviceInterface` | `const std::string& socketPath`（UDS 监听路径，构造注入，来源 §4.3.1 `[server] socket_path`）、`schedManager* mgr`（关联，构造注入）、`int maxConn`（UDS 并发连接上限，构造注入，来源 §4.3.1 `[server] max_conn`） | public → — | 路径可为空（由 `start` S2 拒绝）；`mgr` 可为 `nullptr`（由各方法 S1 兜底） | `socketPath` 置注入路径、`schedManager` 指向注入对象、`maxConn` 置注入值（非正值回退 16）；`running = false` | 接收套接字路径、总控引用与并发上限并把运行标志置初值；**只做赋值、不做 I/O**（`UDSService` 为全静态类、无实例可创建，监听由 `start()` 直接调其静态方法建立），且不拥有 `schedManager` |
 | 方法 | `~serviceInterface` | 无 | public → — | — | `running = false`；UDS 端点与连接全关闭 | 若 `running == true`：先置 `running = false` 再调 `UDSService::stop()` 关闭端点与连接（**先置标志再拆资源**）；**不删除 `schedManager`**（不拥有）。因**析构不保证被调用**，正常清理一律走显式 `stop()`，本析构仅作兜底 |
@@ -410,7 +410,7 @@
 | 属性 | `failCount` | `int` | private | 初值 `0` | — | **只统计连续推理失败**：推理成功清零、推理失败递增，达阈值 N 触发降级（两级阶梯，见 D-08）；**执行失败不计**（D-34） |
 | 方法 | `schedManager` | `systemMonitor* monitor`, `decisionMaker* maker`, `decisionExecutor* executor`（三者关联，构造注入）, `const std::string& model = "default"`（目标模型名，**带默认值**，装配层可省略） | public → — | 三指针可为 `nullptr`（由方法侧前置校验兜底） | 三引用置注入值；`model` 置入参（**缺省即 `"default"`**）；`failCount = 0` | 接收监控器、推理器、执行器三个引用与目标模型名并置失败计数初值；**只做赋值、不做 I/O**，不拥有这三个引用，**也不加载模型**——首次加载由装配层在构造后调 `setModel`（D-11） |
 | 方法 | `~schedManager` | 无 | public → — | — | 无状态改变 | **平凡析构**：`monitor` / `maker` / `executor` 均为注入引用，**一律不 `delete`**；`model` / `failCount` 为值语义成员，随对象自动销毁 |
-| 方法 | `taskAsk` | `const TaskInfo&` | public → `ActionInfo` | 三引用已装配 | 返回结果；`failCount` 按成败清零或递增 | 取系统状态 → `makeDecision(TaskInfo, SystemInfo)` → 失败则 `handleDecideFailure()` → `execDecision()` → 组装返回 |
+| 方法 | `taskAsk` | `const TaskInfo&` | public → `ActionInfo` | 三引用已装配 | 返回结果；`failCount` 按成败清零或递增 | 取系统状态 → `makeDecision(TaskInfo, SystemInfo)` → 失败则 `handleDecideFailure()` → `execDecision()` → 组装返回；返回前输出一行决策日志（格式见算法步骤后） |
 | 方法 | `getSystemInfo` | 无 | public → `SystemStateSnapshot` | `monitor` 已装配 | 无副作用 | `monitor->getSystemInfo()` 取 `SystemInfo`，**直接以 `SystemInfo` 本体作为状态分量** + 附当前 `model`，组装为对外应答载荷返回（`SystemStateSnapshot` **非系统状态类型**；字段见本节末「`SystemStateSnapshot` 字段定义」） |
 | 方法 | `getModel` | 无 | public → `std::string` | — | 无副作用 | 直接读 `model` |
 | 方法 | `setModel` | `const std::string&`（模型完整路径；空串表示停用推理） | public → `bool` | `maker` 非空（停用分流不要求） | 空串分流置空串；否则 `model` 更新为路径解析出的模型名 | 停用分流 → 交 `maker->setModelPath()` 换路径并加载 → 成功才改 `model` |
@@ -434,7 +434,16 @@
 - S4. 调 `maker->makeDecision(request, sysInfo)` 取得 `Decision`；返回的 `Decision` **未选中任何处理器**（推理失败）→ 调 `handleDecideFailure()`，返回 `ok=false`、`reason=Reason::inferenceFailed` 的无动作 `ActionInfo`（`message="inference failed"`），跳到 S7。
 - S5. 推理成功 → **重置失败计数** `failCount = 0`。
 - S6. 调 `executor->execDecision(decision)` 下发动作，取得 `ActionInfo`（含**本次唯一动作**及其 `ResultInfo`；`reason` 已由执行链按失败点填写，见 D-33）。执行失败（`ok=false`）**不回退 `failCount`、不触发降级**——降级只面向推理失败，设备写入失败换个模型也照错（D-34）。
-- S7. 返回该 `ActionInfo`；`ok` / `message` / `reason` 由 `result` 镜像（§3.9 字段定义），**不再二次加工**。
+- S7. 返回该 `ActionInfo`；`ok` / `message` / `reason` 由 `result` 镜像（§3.9 字段定义），**不再二次加工**。返回前输出一行**决策日志**（格式见下）。
+
+**决策日志（`taskAsk` 收尾，成败都记）**：向 stdout 输出**一行**固定格式记录，由 systemd journal 归集（§4.1「运行日志不保存」口径，本类不持日志文件，journal 自带时间戳故行内不重复记时）。格式为空格分隔的 `key=value`，**键序固定**以便 grep 与事后切分：
+
+```
+DECISION req=<request_id> model=<模型名|-> sys=(ucpu,unpu,cpuFreqKHz,npuFreqKHz) act=<动作编号|-> dev=<cpu|npu|-> freq=<kHz|-> ok=<0|1> reason=<Reason 枚举名|->
+```
+
+- 缺 source 的键记 `-`：停用分流 / 未就绪时 `act` / `dev` / `freq` 记 `-`（`req` 恒在——停用分流下请求已受理，`request_id` 是调用方的关联键）；`sys` 四值恒在（取本拍 `SystemInfo`，未装配记零值）；`reason` 成功记 `-`、失败记 `Reason` 枚举名（与 `ActionInfo.reason` 同源，D-33）。
+- 日志**只作人读排障**，不参与程序判定（与 `message` 同一口径，§4.6.3）。
 
 **`schedManager::getSystemInfo()`**
 - S1. 调 `monitor->getSystemInfo()` 读取系统状态缓存 `SystemInfo`；**载荷的状态分量即 `SystemInfo` 本体**。
@@ -1028,6 +1037,13 @@
 
 **分离与降耦合**：C++ 侧仅读契约即可获知维度约定，不依赖训练侧代码或网络结构。
 
+**字段级校验**（解析期，`ContractFile::loadContract` 逐项执行，任一不符即整体失败；口径与代码实现一致）：
+
+- `input_dim` / `output_dim` **非负**；`input_fields` / `actions` 必须为数组；
+- `input_fields` 每项：`name` **非空**（**唯一性校验为待实现项**——重复名会静默覆盖特征分量，补齐前靠评审把关）；`source` **闭集**（仅 `task` / `system` 两种取值）；`raw_min ≤ raw_max`（写反即拒绝——分母为负、归一化全错）；`min ≤ max`（`min` / `max` 可缺省，缺省 `[0,1]`）；
+- `actions` 每项：`device` 非空；`freq_khz` 非负且不超过 int 上限（kHz 量纲下 RK3588 上限 2.256 GHz 远在范围内）；
+- **不做业务判断**（解析口径，与三道校验分工一致）：`device` 不校验是否 `cpu` / `npu`（非法标识留给运行期 `3001`，D-33），动作频率不与设备档位表比对（那是运行期 `freqUnavailable` / `3002` 的事）。
+
 **三道一致性校验**：
 
 1. 要求 `input_dim` 等于 `input_fields` 项数；
@@ -1143,6 +1159,12 @@
   - S3.2 `output_dim` 与动作定义条数一致。
 - S4. 全部一致 → 返回 `true`；否则 → 返回 `false`。
 
+#### 4.5.5 `json::Value` —— JSON 值组件
+
+JSON 解析与序列化的**全系统唯一实现**，载体为 `common/include/Json.h` 与 `common/src/Json.cpp`（`json::Value` 值对象 + `Value::parse` 静态入口）。与上列三个封装类同属 common 基础设施层，**不计入 §1 的 13 个设计类**（同 D-26 口径）。能力面：`Value::parse(text, out, err)` 严格解析（UTF-8 校验，失败经 `err` 返回原因）；`asString` / `asNumber` / `asInt` 等带类型守卫的读取与 `find(key)` 查子节点；`objectItems()` **保序**遍历对象成员，是 dump 键序稳定的实现保证；`dump()` 紧凑输出。解析规格（伪 JSON 拒绝、深度上限等）统一见 §4.6.1，不在此复述。
+
+本系统的消费者有二：`ContractFile`（§4.5.4，契约解析）与协议侧载荷编解码（§4.6，`handleFrame` 的载荷解码与应答组壳）——**同一功能不并存两份实现**（D-37）。
+
 ### 4.6 通信报文设计（UDS 帧格式与载荷）
 
 推理引擎与 `schedctl` 均经 UDS 与 `schedd` 交互，报文分**帧头**与**载荷**两段。本节约定帧的二进制形态、应答外壳、错误码与各报文的顶层载荷键；三个业务载荷的**字段定义均不在本节**——`SystemStateSnapshot` 见 §3.6 末、`ActionInfo` / `ResultInfo` 见 §3.9，本节只定顶层键、不复述字段。`TaskInfo` 是例外——它**没有固定字段集**，形态为「标识 + 命名特征表」，其键集由契约 `input_fields` 中 `source=task` 的项决定（见 §4.4 / D-28）。
@@ -1163,6 +1185,15 @@
 - 载荷为 **UTF-8 JSON 对象**；`GetState` 请求可无载荷（`length = 0`，等价于 `{}`）。
 - **单帧上限 64 KiB**：`length > 65536` → 回 `1001` 并断连，**不为其分配缓冲**（防内存放大攻击）。
 - 接收侧按 `length` 切帧：不足一帧留在 `Conn::inbuf` 等后续字节（**半包**）；一次读到多帧则逐帧处理（**粘包**）。
+
+**载荷解析规格**：解析器为全系统唯一实现（`json::Value`，§4.5.5），契约文件与协议载荷**同规格**——
+
+- **UTF-8 严格校验**：非法 UTF-8 序列、字符串内的裸控制字符（裸换行 / 制表等）→ 解析失败；
+- **数字字面量从紧**：前导零（如 `007`）、`NaN` / `Infinity` 字面量 → 解析失败——载荷不合法即回 `1004`，连接保持；
+- 嵌套深度上限 **16 层**，单份解析文本上限 **1 MiB**（帧上限 64 KiB，两条上限均不构成实际约束，只作防线）；
+- 浮点序列化 `%.10g`（利用率 0~1 量级，10 位有效数字足够），非有限数输出 `null`。
+
+> **【D-37｜裁决】JSON 实现唯一化**：JSON 解析与序列化全系统**只保留一份实现**——`common/include/Json.h` / `common/src/Json.cpp`（`json::Value`）。`serviceInterface` 原内联的私有读写工具集（约 400 行）**删除**，业务层（载荷解码、`actionInfoToJson` / `snapshotToJson` 组壳）改调 `json::Value`；更早的一套工具头 JsonUtil（无任何消费者）弃用删除。解析规格随唯一实现固定（见上）：伪 JSON（前导零 / `NaN` / 裸控制字符）从旧实现的静默接受改为**解析失败 → `1004`**——协议面**有意收紧**，与 `1004`「载荷非合法 JSON」的既有定义一致，不新增错误码。动机：多份解析实现必然口径漂移（宽松度、浮点格式、键序各走各的），唯一实现是结构性防疫。
 
 #### 4.6.2 应答外壳
 
@@ -1289,8 +1320,9 @@
 | D-34 | 裁决 | 执行失败不参与降级 | `execDecision` 的 `ok=false` 只透传 + 记日志，不增不清 `failCount`、不触发 D-08 降级（三类失败皆配置 / 权限 / 驱动问题，换模型无用） | §3.6 |
 | D-35 | 裁决 | 两线程运行模型 | 只有服务线程与监控线程，**决策不单独成线程**（「三线程」说法作废）：`taskAsk` 同步、推理在服务线程内完成；代价是推理期间请求排队，由 D-31 硬超时封顶 | §6 |
 | D-36 | 裁决 | 监控线程停止标志归装配层 | 由 `main()` 持 `std::atomic<bool> monitorRun` 作循环条件；**不放 `Timer`**（它只做到期判定）、**不复用 `serviceInterface::running`**（服务生命周期标志，语义不同） | §6 |
+| D-37 | 裁决 | JSON 实现唯一化 | 全系统唯一实现 `common/include/Json.h/cpp`（`json::Value`）：`serviceInterface` 内联工具集删除、JsonUtil 头弃用；解析规格随实现固定（伪 JSON 拒绝 → `1004`、深度 16 层、文本 1 MiB、浮点 `%.10g`），协议面有意收紧、不新增错误码 | §4.6 |
 
-合计 **36 条**：裁决 24、约定 6、提示 3、说明 3。
+合计 **37 条**：裁决 25、约定 6、提示 3、说明 3。
 
 ## 6. 运行模型
 
